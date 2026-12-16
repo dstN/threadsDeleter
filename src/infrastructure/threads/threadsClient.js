@@ -1,6 +1,6 @@
 import { API_BASE_URL, THREAD_FIELDS } from '../../config/config.js';
 import { withBackoff } from '../../shared/backoff.js';
-import { ApiError } from '../../shared/errors.js';
+import { ApiError, ValidationError } from '../../shared/errors.js';
 
 /**
  * Low-level HTTP client for the Threads Graph API.
@@ -13,8 +13,25 @@ import { ApiError } from '../../shared/errors.js';
 /**
  * Build a full API URL with query parameters.
  */
+const API_ORIGIN = new URL(API_BASE_URL).origin;
+
+/**
+ * Threads media IDs are numeric. Anything else must never reach a URL:
+ * `new URL('/' + id, base)` turns an id such as `/evil.example/x` into a
+ * request to another host (SSRF).
+ */
+export function assertMediaId(mediaId) {
+	if (typeof mediaId !== 'string' || !/^\d{1,32}$/.test(mediaId)) {
+		throw new ValidationError('Invalid Threads media ID.');
+	}
+	return mediaId;
+}
+
 function buildUrl(path, params = {}) {
 	const url = new URL(path, API_BASE_URL);
+	if (url.origin !== API_ORIGIN) {
+		throw new ValidationError('Refusing to call a host other than the Threads API.');
+	}
 	for (const [k, v] of Object.entries(params)) {
 		if (v !== undefined && v !== null) {
 			url.searchParams.set(k, String(v));
@@ -27,7 +44,9 @@ function buildUrl(path, params = {}) {
  * Generic request wrapper with JSON parsing and error mapping.
  */
 async function request(url, opts, logger) {
-	const res = await fetch(url, opts);
+	// Never follow redirects: the access token is in the URL, and a redirect
+	// could carry the request to another host.
+	const res = await fetch(url, { ...opts, redirect: 'error' });
 	const body = await res.text();
 
 	let json;
@@ -100,7 +119,7 @@ export async function fetchUserReplies(token, logger, { limit = 25, after } = {}
  * Delete a single Threads media object by its ID.
  */
 export async function deleteThread(mediaId, token, logger) {
-	const url = buildUrl(`/${mediaId}`, { access_token: token });
+	const url = buildUrl(`/${assertMediaId(mediaId)}`, { access_token: token });
 
 	return withBackoff(() => request(url, { method: 'DELETE' }, logger), logger);
 }
@@ -111,7 +130,7 @@ export async function deleteThread(mediaId, token, logger) {
  * @returns {Promise<number>} like count
  */
 export async function fetchMediaLikes(mediaId, token, logger) {
-	const url = buildUrl(`/${mediaId}/insights`, {
+	const url = buildUrl(`/${assertMediaId(mediaId)}/insights`, {
 		metric: 'likes',
 		access_token: token,
 	});

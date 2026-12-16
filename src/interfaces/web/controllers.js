@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import { OAuthProvider } from '../../infrastructure/auth/oauthProvider.js';
-import { validateAccessToken } from '../../infrastructure/threads/threadsClient.js';
+import { validateAccessToken, assertMediaId } from '../../infrastructure/threads/threadsClient.js';
 import { fetchReplies, VALID_TYPES } from '../../core/services/replyService.js';
 import { deleteReplies } from '../../core/services/deleteService.js';
 import { createRateLimiter } from '../../core/services/rateLimiter.js';
 import { DeletionReport } from '../../core/domain/deletionReport.js';
+import { parseSignedRequest } from '../../infrastructure/auth/signedRequest.js';
 
 // ─── Helpers ─────────────────────────────────────────────────
 
@@ -20,6 +21,40 @@ function extractUser(req) {
 	} catch {
 		return {};
 	}
+}
+
+const STATE_COOKIE = 'oauth_state';
+
+function isMediaId(id) {
+	try {
+		assertMediaId(id);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function readCookie(req, name) {
+	const header = req.headers.cookie || '';
+	for (const part of header.split(';')) {
+		const [k, ...v] = part.trim().split('=');
+		if (k === name) return v.join('=');
+	}
+	return null;
+}
+
+function safeEqual(a, b) {
+	const x = Buffer.from(String(a));
+	const y = Buffer.from(String(b));
+	return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+function isHttps(req) {
+	return req.secure || req.headers['x-forwarded-proto'] === 'https';
+}
+
+function stateCookie(value, maxAge, secure) {
+	return `${STATE_COOKIE}=${value}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
 }
 
 // ─── Public pages ────────────────────────────────────────────
@@ -50,14 +85,11 @@ export function tokenLogin(req, res) {
 /** GET /auth/login — Start OAuth flow */
 export function oauthLogin(req, res) {
 	const provider = new OAuthProvider();
-	// Stateless state: timestamp based to prevent replay, signed with secret?
-	// For simplicity without cookies, we skip robust state validation or use a fixed one.
-	// Meta requires state. We use a simple random one but we can't verify it easily without cookies.
-	// Mitigation: We accept any state that matches our signature?
-	// Let's just use 'stateless' for now or a random UUID.
+	// The state is bound to this browser with a short-lived cookie and checked
+	// in the callback, so a callback URL prepared by someone else is rejected.
 	const state = crypto.randomUUID();
+	res.setHeader('Set-Cookie', stateCookie(state, 600, isHttps(req)));
 	const url = provider.getAuthorizationUrl(state);
-	console.log(`[OAuth] Redirecting to: ${url}`);
 	res.redirect(url);
 }
 
@@ -65,7 +97,12 @@ export function oauthLogin(req, res) {
 export function oauthCallback(logger) {
 	return async (req, res) => {
 		try {
-			const { code } = req.query; // Ignoring state verification for stateless mode
+			const { code, state } = req.query;
+			const expected = readCookie(req, STATE_COOKIE);
+			res.setHeader('Set-Cookie', stateCookie('', 0, isHttps(req)));
+			if (typeof code !== 'string' || typeof state !== 'string' || !expected || !safeEqual(state, expected)) {
+				throw new Error('Invalid OAuth state. Please start the login again.');
+			}
 
 			const provider = new OAuthProvider();
 			const { accessToken, userId } = await provider.exchangeCode(code);
@@ -80,6 +117,7 @@ export function oauthCallback(logger) {
 				logger.warn('Failed to fetch user profile during callback', e);
 			}
 
+			res.setHeader('Cache-Control', 'no-store');
 			res.render('oauth_success', {
 				token: accessToken,
 				user: user,
@@ -240,7 +278,10 @@ export function executeDelete(logger) {
 			// But strict verifying defeats the "Stateless" perf benefit.
 			// Items are just IDs + Metadata. Deletion logic only uses IDs.
 			// The metadata is for the REPORT.
-			const allItems = JSON.parse(req.body.itemsJSON || '[]');
+			// itemsJSON comes back from the browser, so it is untrusted: keep only
+			// entries whose id is a numeric Threads media ID.
+			const parsed = JSON.parse(req.body.itemsJSON || '[]');
+			const allItems = (Array.isArray(parsed) ? parsed : []).filter((item) => item && isMediaId(item.id));
 			const itemsToDelete = allItems.filter((item) => selectedIds.includes(item.id));
 
 			if (itemsToDelete.length === 0) {
@@ -299,7 +340,6 @@ export function executeDelete(logger) {
 /** POST /auth/deauthorize — Called when user removes app */
 export function deauthorizeCallback(logger) {
 	return (req, res) => {
-		const { parseSignedRequest } = require('../../infrastructure/auth/signedRequest.js');
 		const signedRequest = req.body.signed_request;
 		const data = parseSignedRequest(signedRequest);
 		if (!data) return res.status(400).send('Invalid request');
@@ -311,7 +351,6 @@ export function deauthorizeCallback(logger) {
 /** POST /auth/data-deletion — Called when user requests data deletion */
 export function dataDeletionCallback(logger) {
 	return (req, res) => {
-		const { parseSignedRequest } = require('../../infrastructure/auth/signedRequest.js');
 		const signedRequest = req.body.signed_request;
 		const data = parseSignedRequest(signedRequest);
 		if (!data) return res.status(400).send('Invalid request');
@@ -324,8 +363,13 @@ export function dataDeletionCallback(logger) {
 
 /** GET /deletion-status/:code */
 export function deletionStatusPage(req, res) {
+	// The confirmation code is the numeric Meta user id (see dataDeletionCallback).
+	const { code } = req.params;
+	if (!/^[A-Za-z0-9_-]{1,64}$/.test(code)) {
+		return res.status(400).send('Invalid confirmation code');
+	}
 	res.render('deletion_status', {
 		title: 'Data Deletion Status',
-		code: req.params.code,
+		code,
 	});
 }
